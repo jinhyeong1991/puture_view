@@ -717,7 +717,7 @@ async function generate(m, prompt, refs, ratio, quality) {
 function saveImage(entry) {
   const a = document.createElement("a"); a.href = entry.dataUrl;
   const ext = entry.mime.includes("jpeg") ? "jpg" : "png";
-  a.download = `puture_${entry.model.replace(/[^a-z0-9.\-]+/gi, "_")}_${entry.time}.${ext}`;
+  a.download = entry.fileName || `puture_${entry.model.replace(/[^a-z0-9.\-]+/gi, "_")}_${entry.time}.${ext}`;
   document.body.append(a); a.click(); a.remove();
 }
 
@@ -1158,6 +1158,374 @@ async function runMaskEdit(src, prompt, modelId, ref) {
   entry.pending = false; renderGallery();
 }
 
+/* ====================================================================
+ * 🧽 워터마크 일괄 지우기
+ * 한 번 칠한 영역(템플릿)을 이미지마다 크기에 맞춰 늘려 적용하고, 썸네일을 눌러 이미지별로 따로 칠할 수도 있습니다.
+ * - 무료: 칠한 곳을 주변 픽셀로 메움 (다중 해상도 조화 보간, 원본 해상도 그대로, 칠하지 않은 곳은 원본 픽셀)
+ * - AI: maskEdit 엔진으로 칠한 곳만 다시 그림 (이미지당 모델 1장 값)
+ * ==================================================================== */
+const WM_MAX = 50, WM_MASK_SIDE = 2048;
+const WM_PROMPT = "Completely remove the watermark, logo, stamp or overlaid text in this area and fill it with the surrounding background, continuing its texture, pattern, edges and lighting so it looks like nothing was ever there. Do not add any new object, text or logo.";
+const wm = { items: [], tmpl: null, mode: "local", model: "", busy: false, seq: 0, dlg: { item: null, tool: "rect", size: 30, undo: [], drawing: false, start: null, snap: null, last: null } };
+
+function wmSay(msg, kind) { const el = $("wmStatus"); el.textContent = msg || ""; el.className = "status" + (kind ? " " + kind : ""); }
+function hasPaint(c) { return !!c && maskArea(c) >= 0.00005; }
+
+/* 이미지 크기에 맞춘 마스크: 개별 마스크 > 템플릿(늘려서) */
+function wmMaskFor(it, w, h) {
+  const src = it.mask || wm.tmpl; if (!src) return null;
+  const c = newCanvas(w, h), x = c.getContext("2d"); x.imageSmoothingEnabled = false; x.drawImage(src, 0, 0, w, h);
+  return c;
+}
+
+/* 마스크를 r픽셀 넓힘 (글자 가장자리 안티에일리어싱·그림자까지 덮도록) */
+function dilateMask(mask, r) {
+  const c = newCanvas(mask.width, mask.height), x = c.getContext("2d");
+  for (let a = 0; a < 16; a++) x.drawImage(mask, Math.round(Math.cos((a * Math.PI) / 8) * r), Math.round(Math.sin((a * Math.PI) / 8) * r));
+  x.drawImage(mask, 0, 0);
+  return c;
+}
+
+/* 구멍(hole=1)을 주변 픽셀로 메움: 절반 해상도로 줄여 먼저 풀고, 올려서 이어 붙인 뒤 라플라스 완화(조화 보간) */
+function fillHoles(px, hole, w, h) {
+  const idx = []; for (let i = 0; i < w * h; i++) if (hole[i]) idx.push(i);
+  if (!idx.length) return;
+  if (w > 8 && h > 8) {
+    const w2 = Math.ceil(w / 2), h2 = Math.ceil(h / 2), cp = new Float32Array(w2 * h2 * 4), ch = new Uint8Array(w2 * h2);
+    for (let y2 = 0; y2 < h2; y2++) for (let x2 = 0; x2 < w2; x2++) {
+      let n = 0; const o = (y2 * w2 + x2) * 4;
+      for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+        const x = x2 * 2 + dx, y = y2 * 2 + dy; if (x >= w || y >= h) continue;
+        const i = y * w + x; if (hole[i]) continue;
+        n++; for (let k = 0; k < 4; k++) cp[o + k] += px[i * 4 + k];
+      }
+      if (n) for (let k = 0; k < 4; k++) cp[o + k] /= n; else ch[y2 * w2 + x2] = 1;
+    }
+    fillHoles(cp, ch, w2, h2);
+    for (const i of idx) { // 이중 선형으로 올리기
+      const x = i % w, y = (i / w) | 0;
+      const fx = Math.min(w2 - 1, Math.max(0, (x + 0.5) / 2 - 0.5)), fy = Math.min(h2 - 1, Math.max(0, (y + 0.5) / 2 - 0.5));
+      const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(w2 - 1, x0 + 1), y1 = Math.min(h2 - 1, y0 + 1), ax = fx - x0, ay = fy - y0;
+      for (let k = 0; k < 4; k++) {
+        const a = cp[(y0 * w2 + x0) * 4 + k], b = cp[(y0 * w2 + x1) * 4 + k], c = cp[(y1 * w2 + x0) * 4 + k], d = cp[(y1 * w2 + x1) * 4 + k];
+        px[i * 4 + k] = (a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + d * ax) * ay;
+      }
+    }
+  } else { // 가장 작은 단계: 바깥부터 한 겹씩 이웃 평균으로 채움
+    const known = Uint8Array.from(hole, (v) => (v ? 0 : 1));
+    let left = idx.slice();
+    while (left.length) {
+      const next = [], fill = [];
+      for (const i of left) {
+        const x = i % w, y = (i / w) | 0; let n = 0; const s = [0, 0, 0, 0];
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const j = ny * w + nx; if (!known[j]) continue;
+          n++; for (let k = 0; k < 4; k++) s[k] += px[j * 4 + k];
+        }
+        if (n) { fill.push(i); for (let k = 0; k < 4; k++) px[i * 4 + k] = s[k] / n; } else next.push(i);
+      }
+      if (!fill.length) { for (const i of next) for (let k = 0; k < 4; k++) px[i * 4 + k] = k === 3 ? 255 : 128; break; }
+      fill.forEach((i) => (known[i] = 1)); left = next;
+    }
+  }
+  // 라플라스 완화 (Gauss-Seidel): 구멍 안을 경계 색으로 매끄럽게 이음
+  for (let it = 0; it < 24; it++) for (const i of idx) {
+    const x = i % w, y = (i / w) | 0;
+    const l = x > 0 ? i - 1 : i + 1, r = x < w - 1 ? i + 1 : i - 1, u = y > 0 ? i - w : i + w, d = y < h - 1 ? i + w : i - w;
+    for (let k = 0; k < 4; k++) px[i * 4 + k] = (px[l * 4 + k] + px[r * 4 + k] + px[u * 4 + k] + px[d * 4 + k]) / 4;
+  }
+}
+
+/* 무료 방식: 칠한 곳의 범위만 잘라서 메운 뒤, 원본 위에 다시 얹음 */
+function inpaintLocal(base, mask) {
+  const W = base.width, H = base.height;
+  const md = mask.getContext("2d").getImageData(0, 0, W, H).data;
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (md[(y * W + x) * 4 + 3] > 16) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const out = newCanvas(W, H), oc = out.getContext("2d"); oc.drawImage(base, 0, 0);
+  if (x1 < 0) return out;
+  const pad = Math.max(12, Math.round(Math.min(W, H) * 0.02));
+  x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(W - 1, x1 + pad); y1 = Math.min(H - 1, y1 + pad);
+  const w = x1 - x0 + 1, h = y1 - y0 + 1;
+  const im = oc.getImageData(x0, y0, w, h), px = Float32Array.from(im.data), hole = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) hole[y * w + x] = md[((y + y0) * W + (x + x0)) * 4 + 3] > 16 ? 1 : 0;
+  fillHoles(px, hole, w, h);
+  // 매끈한 메움 위에 주변과 비슷한 고운 입자를 살짝 얹어 '뭉개진 티'를 줄임
+  let n = 0, v = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x; if (hole[i] || hole[i - 1] || hole[i + 1]) continue;
+    const g = (im.data[i * 4] + im.data[i * 4 + 1] + im.data[i * 4 + 2]) / 3, g2 = (im.data[(i + 1) * 4] + im.data[(i + 1) * 4 + 1] + im.data[(i + 1) * 4 + 2]) / 3;
+    v += (g - g2) * (g - g2); n++;
+  }
+  const grain = n ? Math.min(6, Math.sqrt(v / n / 2)) : 0;
+  for (let i = 0; i < w * h; i++) if (hole[i]) {
+    const z = grain ? (Math.random() + Math.random() + Math.random() - 1.5) * grain : 0;
+    for (let k = 0; k < 3; k++) im.data[i * 4 + k] = px[i * 4 + k] + z;
+    im.data[i * 4 + 3] = px[i * 4 + 3];
+  }
+  oc.putImageData(im, x0, y0);
+  return out;
+}
+
+function wmModels() { return editModels(); }
+function wmCurrentModel() { return wmModels().find((x) => x.id === wm.model) || null; }
+
+function renderWmMode() {
+  document.querySelectorAll("#wmMode .rchip").forEach((b) => { const on = b.dataset.m === wm.mode; b.classList.toggle("on", on); b.setAttribute("aria-checked", on); });
+  const ai = wm.mode === "ai", sel = $("wmModel"), list = wmModels();
+  $("wmModelRow").hidden = !ai;
+  if (ai) {
+    sel.textContent = "";
+    list.forEach((x) => { const o = document.createElement("option"); o.value = x.id; o.textContent = `${x.label}${VERIFIED.has(x.id) ? "" : " (미검증)"}`; sel.append(o); });
+    if (!list.some((x) => x.id === wm.model)) wm.model = (list.find((x) => x.provider === "openai" && VERIFIED.has(x.id)) || list[0] || {}).id || "";
+    sel.value = wm.model;
+  }
+  let note;
+  if (!ai) note = "칠한 곳을 바로 옆 배경 색으로 이어서 메웁니다. 무료·원본 해상도 그대로이고 칠하지 않은 곳은 원본 픽셀이 남습니다. 단색·그라데이션·흐린 배경에서 잘 되고, 글자·무늬가 많은 곳은 번져 보일 수 있으니 그럴 땐 ✨ AI를 쓰세요.";
+  else if (!list.length) note = "AI 방식은 Gemini·OpenAI·Qwen 중 하나의 API 키가 필요합니다. ⚙ API 키 설정에서 입력하세요.";
+  else {
+    const m = wmCurrentModel(), q = m ? editQuality(m.provider, 1600, 1600) : "", usd = m ? unitUsd(m.id, q) : null, n = wm.items.length || 1;
+    note = `${m ? EDIT_NOTE[m.provider] || "" : ""} 이미지 1장마다 모델 1회 호출(${usd ? `약 $${usd} ≈ ${(Math.round((usd * USD_KRW) / 10) * 10).toLocaleString()}원` : "비용 확인 필요"})${wm.items.length ? ` · ${n}장 합계 약 $${usd ? (usd * n).toFixed(2) : "?"}` : ""}. 칠한 곳 밖은 원본 픽셀 그대로 남습니다.`;
+  }
+  $("wmNote").textContent = note; $("wmNote").classList.toggle("warn", ai);
+  refreshWmButtons();
+}
+
+function refreshWmButtons() {
+  const n = wm.items.length, painted = wm.items.filter((it) => it.mask || wm.tmpl).length;
+  $("btnWmMark").disabled = !n || wm.busy; $("btnWmReset").disabled = !n || wm.busy;
+  $("btnWmRun").disabled = !n || !painted || wm.busy || (wm.mode === "ai" && !wmCurrentModel());
+  $("btnWmRun").textContent = wm.busy ? "지우는 중..." : n ? `워터마크 지우기 (${painted}장)` : "워터마크 지우기";
+  $("btnWmSave").disabled = wm.busy || !wm.items.some((it) => it.result);
+  const own = wm.items.filter((it) => it.mask).length;
+  $("wmMarkNote").textContent = !n ? "" : !wm.tmpl && !own ? "먼저 '지울 곳 칠하기'로 워터마크 자리를 칠하세요. 썸네일을 누르면 그 이미지만 따로 칠할 수 있어요."
+    : `빨간 곳이 지울 자리입니다. 크기가 다른 이미지는 같은 비율 위치로 늘려 적용돼요.${own ? ` 따로 칠한 이미지 ${own}장.` : ""} 썸네일을 누르면 그 이미지만 고칠 수 있어요.`;
+}
+
+/* 썸네일: 이미지 위에 지울 곳을 빨갛게 겹쳐 보여 줌 */
+function renderWmThumbs() {
+  const box = $("wmThumbs"); box.textContent = "";
+  wm.items.forEach((it, i) => {
+    const d = document.createElement("div"); d.className = "thumb wmthumb" + (it.result ? " done" : it.error ? " fail" : "");
+    d.tabIndex = 0; d.setAttribute("role", "button"); d.title = it.error ? `실패: ${it.error}` : `${it.name} · ${it.w}×${it.h} · 눌러서 이 이미지만 따로 칠하기`;
+    d.setAttribute("aria-label", `${it.name} 지울 곳 따로 칠하기`);
+    const c = document.createElement("canvas"); c.width = it.thumb.width; c.height = it.thumb.height;
+    const x = c.getContext("2d"); x.drawImage(it.result ? it.resultThumb : it.thumb, 0, 0);
+    const m = !it.result && wmMaskFor(it, c.width, c.height);
+    if (m) { x.globalAlpha = 0.55; x.drawImage(markedImage(newCanvas(c.width, c.height), m), 0, 0); }
+    d.append(c);
+    if (it.mask) { const t = document.createElement("span"); t.className = "tag"; t.textContent = "개별"; d.append(t); }
+    const no = document.createElement("span"); no.className = "no"; no.textContent = it.result ? "✓" : it.error ? "!" : `${i + 1}`; d.append(no);
+    const b = document.createElement("button"); b.type = "button"; b.textContent = "×"; b.setAttribute("aria-label", `${it.name} 빼기`);
+    b.addEventListener("click", (ev) => { ev.stopPropagation(); if (wm.busy) return; wm.items.splice(i, 1); renderWmThumbs(); renderWmMode(); });
+    d.append(b);
+    const open = () => { if (!wm.busy) openWmPainter(it).catch((e) => wmSay(e.message || String(e), "err")); };
+    d.addEventListener("click", open);
+    d.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(); } });
+    box.append(d);
+  });
+  refreshWmButtons();
+}
+
+async function addWmFiles(list) {
+  const files = Array.from(list || []).filter((f) => f.type && f.type.startsWith("image/"));
+  if (!files.length) return;
+  let skipped = 0;
+  for (const f of files) {
+    if (wm.items.length >= WM_MAX) { skipped++; continue; }
+    try {
+      const bm = await createImageBitmap(f);
+      const s = Math.min(1, 192 / Math.max(bm.width, bm.height)), t = newCanvas(Math.max(1, Math.round(bm.width * s)), Math.max(1, Math.round(bm.height * s)));
+      t.getContext("2d").drawImage(bm, 0, 0, t.width, t.height);
+      wm.items.push({ id: ++wm.seq, name: f.name || `이미지${wm.seq}`, blob: f, w: bm.width, h: bm.height, thumb: t, mask: null }); bm.close();
+    } catch (e) { skipped++; }
+  }
+  renderWmThumbs(); renderWmMode();
+  wmSay(`${wm.items.length}장 준비됨${skipped ? ` (${skipped}장은 최대 ${WM_MAX}장 초과 또는 읽기 실패로 뺌)` : ""}.${wm.tmpl ? " 지난번 칠한 영역을 그대로 적용했어요." : ""}`, skipped ? "err" : "ok");
+}
+
+/* ---------- 칠하기 창 (네모 · 브러시 · 지우개) ---------- */
+function wmPoint(ev) {
+  const m = $("wmMask"), r = m.getBoundingClientRect();
+  return { x: (ev.clientX - r.left) * m.width / r.width, y: (ev.clientY - r.top) * m.height / r.height, k: m.width / r.width };
+}
+
+async function openWmPainter(item) {
+  const it = item || wm.items[0]; if (!it) return;
+  const bm = await createImageBitmap(it.blob);
+  const s = Math.min(1, WM_MASK_SIDE / Math.max(bm.width, bm.height)), W = Math.round(bm.width * s), H = Math.round(bm.height * s);
+  const img = $("wmImg"), m = $("wmMask");
+  img.width = m.width = W; img.height = m.height = H;
+  img.getContext("2d").drawImage(bm, 0, 0, W, H); bm.close();
+  const mx = m.getContext("2d"); mx.clearRect(0, 0, W, H);
+  const src = item ? it.mask || wm.tmpl : wm.tmpl;
+  if (src) { mx.imageSmoothingEnabled = false; mx.drawImage(src, 0, 0, W, H); }
+  Object.assign(wm.dlg, { item, undo: [], drawing: false });
+  const st = $("wmStage"); st.style.aspectRatio = `${W} / ${H}`; st.style.width = `min(100%, ${((56 * W) / H).toFixed(2)}vh)`;
+  $("wmUndo").disabled = true; $("wmDlgStatus").textContent = "";
+  $("wmTitle").textContent = item ? `🧽 지울 곳 칠하기 · ${it.name}` : `🧽 지울 곳 칠하기 (모든 이미지 공통)`;
+  $("wmHint").textContent = item
+    ? "이 이미지에서 워터마크 자리를 칠하세요. '이 이미지에만 적용'은 이 이미지만, '모든 이미지에 적용'은 따로 칠한 이미지를 뺀 전체 공통 영역을 바꿉니다."
+    : `첫 번째 이미지(${it.name})에서 워터마크 자리를 넉넉하게 칠하세요. 다른 이미지에도 같은 비율 위치로 적용됩니다. 네모로 드래그하면 빠릅니다.`;
+  $("wmUseOwn").hidden = !item;
+  const dlg = $("wmDlg"); dlg.returnValue = "";
+  dlg.addEventListener("close", () => {
+    const v = dlg.returnValue; if (v !== "own" && v !== "all") return;
+    const c = newCanvas(W, H); c.getContext("2d").drawImage(m, 0, 0);
+    const painted = hasPaint(c);
+    if (v === "own") { it.mask = painted ? c : null; it.result = null; it.error = null; }
+    else { wm.tmpl = painted ? c : null; if (item) it.mask = null; wm.items.forEach((x) => { if (!x.mask) { x.result = null; x.error = null; } }); saveWmTemplate(); }
+    renderWmThumbs();
+  }, { once: true });
+  dlg.showModal();
+}
+
+function setupWmPainter() {
+  const m = $("wmMask"), d = wm.dlg;
+  const ctx = () => m.getContext("2d");
+  const stroke = (a, b) => {
+    const x = ctx(); x.globalCompositeOperation = d.tool === "erase" ? "destination-out" : "source-over";
+    x.strokeStyle = "#ff1e3c"; x.lineCap = x.lineJoin = "round"; x.lineWidth = d.size * b.k;
+    x.beginPath(); x.moveTo(a.x, a.y); x.lineTo(b.x, b.y); x.stroke();
+  };
+  const cursor = (ev) => {
+    const c = $("wmCursor"); if (!ev || d.tool === "rect") { c.hidden = true; m.style.cursor = d.tool === "rect" ? "crosshair" : "none"; return; }
+    const st = $("wmStage").getBoundingClientRect(); m.style.cursor = "none";
+    c.hidden = false; c.style.width = c.style.height = `${d.size}px`;
+    c.style.left = `${ev.clientX - st.left - d.size / 2}px`; c.style.top = `${ev.clientY - st.top - d.size / 2}px`;
+  };
+  m.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault(); m.setPointerCapture(ev.pointerId);
+    d.undo.push(ctx().getImageData(0, 0, m.width, m.height)); if (d.undo.length > 15) d.undo.shift();
+    d.drawing = true; d.start = d.last = wmPoint(ev); $("wmUndo").disabled = false;
+    if (d.tool === "rect") d.snap = d.undo[d.undo.length - 1]; else stroke(d.last, d.last);
+  });
+  m.addEventListener("pointermove", (ev) => {
+    cursor(ev); if (!d.drawing) return;
+    const p = wmPoint(ev);
+    if (d.tool === "rect") {
+      const x = ctx(); x.putImageData(d.snap, 0, 0); x.globalCompositeOperation = "source-over"; x.fillStyle = "#ff1e3c";
+      x.fillRect(Math.min(d.start.x, p.x), Math.min(d.start.y, p.y), Math.abs(p.x - d.start.x), Math.abs(p.y - d.start.y));
+    } else { stroke(d.last, p); d.last = p; }
+  });
+  const stop = () => { d.drawing = false; d.snap = null; };
+  m.addEventListener("pointerup", stop); m.addEventListener("pointercancel", stop);
+  m.addEventListener("pointerleave", () => cursor(null));
+  document.querySelectorAll("#wmTool .rchip").forEach((b) => b.addEventListener("click", () => {
+    d.tool = b.dataset.t; cursor(null);
+    document.querySelectorAll("#wmTool .rchip").forEach((x) => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on); });
+  }));
+  $("wmSize").addEventListener("input", () => { d.size = Number($("wmSize").value); });
+  $("wmUndo").addEventListener("click", () => { const u = d.undo.pop(); if (u) ctx().putImageData(u, 0, 0); $("wmUndo").disabled = !d.undo.length; });
+  $("wmClear").addEventListener("click", () => { d.undo.push(ctx().getImageData(0, 0, m.width, m.height)); ctx().clearRect(0, 0, m.width, m.height); $("wmUndo").disabled = false; });
+  ["wmUseAll", "wmUseOwn"].forEach((id) => $(id).addEventListener("click", (ev) => {
+    if (!hasPaint(m) && !(d.item ? d.item.mask : wm.tmpl)) { ev.preventDefault(); const s = $("wmDlgStatus"); s.textContent = "워터마크 자리를 칠해 주세요."; s.className = "status err"; }
+  }));
+}
+
+/* 공통 영역은 다음에 열어도 그대로 쓰도록 저장 (긴 변 1024 PNG) */
+function saveWmTemplate() {
+  if (!wm.tmpl) { store.set({ wmMask: null }); return; }
+  const s = Math.min(1, 1024 / Math.max(wm.tmpl.width, wm.tmpl.height)), c = newCanvas(Math.round(wm.tmpl.width * s), Math.round(wm.tmpl.height * s));
+  c.getContext("2d").drawImage(wm.tmpl, 0, 0, c.width, c.height);
+  store.set({ wmMask: c.toDataURL("image/png") });
+}
+async function loadWmTemplate(dataUrl) {
+  if (!dataUrl) return;
+  try { const bm = await createImageBitmap(await (await fetch(dataUrl)).blob()); const c = newCanvas(bm.width, bm.height); c.getContext("2d").drawImage(bm, 0, 0); bm.close(); wm.tmpl = c; } catch (e) { /* 무시 */ }
+}
+
+/* ---------- 실행 ---------- */
+function wmOutName(it) {
+  const stem = it.name.replace(/\.[^.]+$/, "");
+  return `${stem}_nowm.${it.outMime === "image/jpeg" ? "jpg" : "png"}`;
+}
+
+async function wmProcess(it, model) {
+  const bm = await createImageBitmap(it.blob);
+  const W = bm.width, H = bm.height, base = newCanvas(W, H); base.getContext("2d").drawImage(bm, 0, 0); bm.close();
+  const r = Math.max(2, Math.round(Math.min(W, H) * 0.004));
+  const mask = dilateMask(wmMaskFor(it, W, H), r);
+  let out;
+  if (model) {
+    const q = editQuality(model.provider, W, H);
+    const res = await maskEdit({ model, base, mask, prompt: WM_PROMPT, quality: q });
+    const b = await createImageBitmap(b64ToBlob(res.img.b64, res.img.mime)); out = newCanvas(W, H); out.getContext("2d").drawImage(b, 0, 0, W, H); b.close();
+    it.usd = unitUsd(model.id, q);
+  } else out = inpaintLocal(base, mask);
+  it.outMime = /jpe?g/i.test(it.blob.type) ? "image/jpeg" : "image/png";
+  const after = canvasB64(out, it.outMime, 0.95), before = canvasB64(base, it.outMime, 0.95);
+  const s = Math.min(1, 192 / Math.max(W, H)), t = newCanvas(Math.max(1, Math.round(W * s)), Math.max(1, Math.round(H * s)));
+  t.getContext("2d").drawImage(out, 0, 0, t.width, t.height); it.resultThumb = t;
+  it.result = after;
+  const entry = { wm: true, label: `🧽 ${it.name}`, model: model ? model.id : "watermark_local", fileName: wmOutName(it), prompt: "", ratio: `${W}×${H}`,
+    mime: after.mime, b64: after.b64, dataUrl: `data:${after.mime};base64,${after.b64}`, before, after, time: Date.now(),
+    tag: model ? `🧽 워터마크 제거 · ${model.label}` : "🧽 워터마크 제거 · 주변 픽셀 메움" };
+  state.history.unshift(entry);
+}
+
+async function runWatermark() {
+  if (wm.busy) return;
+  const todo = wm.items.filter((it) => (it.mask || wm.tmpl) && !it.result);
+  if (!todo.length) { wmSay(wm.items.some((it) => it.result) ? "모두 이미 처리했어요. 다시 하려면 영역을 다시 칠하세요." : "먼저 지울 곳을 칠해 주세요.", "err"); return; }
+  const model = wm.mode === "ai" ? wmCurrentModel() : null;
+  if (wm.mode === "ai") {
+    if (!model) { wmSay("AI 방식은 API 키가 있는 모델이 필요합니다.", "err"); return; }
+    const usd = unitUsd(model.id, editQuality(model.provider, 1600, 1600));
+    if (!confirm(`${model.label}로 ${todo.length}장의 워터마크를 지웁니다.\n예상 비용: ${usd ? `약 $${(usd * todo.length).toFixed(2)} (≈ ${(Math.round((usd * todo.length * USD_KRW) / 10) * 10).toLocaleString()}원)` : "확인 필요"}\n진행할까요?`)) return;
+  }
+  wm.busy = true; refreshWmButtons();
+  const t0 = Date.now(); let done = 0, fail = 0;
+  const step = async (it) => {
+    try { it.error = null; await wmProcess(it, model); done++; }
+    catch (e) { it.error = e.message || String(e); fail++; }
+    wmSay(`${model ? "AI로" : "주변 픽셀로"} 지우는 중... ${done + fail}/${todo.length}${fail ? ` (실패 ${fail})` : ""}`);
+    renderWmThumbs();
+    if (done % 3 === 0 || done + fail === todo.length) renderGallery();
+  };
+  wmSay(`${model ? "AI로" : "주변 픽셀로"} 지우는 중... 0/${todo.length}`);
+  try {
+    if (model) await runPool(todo.map((it) => () => step(it)), 2);
+    else for (const it of todo) { await step(it); await new Promise((r) => setTimeout(r, 0)); }
+  } finally { wm.busy = false; renderGallery(); renderWmThumbs(); }
+  const firstErr = todo.find((it) => it.error);
+  wmSay(`완료: ${done}장 성공${fail ? ` · ${fail}장 실패 (${firstErr.error})` : ""} · ${((Date.now() - t0) / 1000).toFixed(1)}초. 결과 카드의 '수정 전 보기'로 비교하고, '결과 모두 저장'으로 한 번에 받으세요.`, fail ? "err" : "ok");
+}
+
+async function saveAllWm() {
+  const list = wm.items.filter((it) => it.result);
+  for (const it of list) {
+    const a = document.createElement("a"); a.href = `data:${it.result.mime};base64,${it.result.b64}`; a.download = wmOutName(it);
+    document.body.append(a); a.click(); a.remove();
+    await new Promise((r) => setTimeout(r, 250)); // 연속 다운로드가 막히지 않게 간격
+  }
+  wmSay(`${list.length}장을 저장했어요. (처음이면 크롬이 '여러 파일 다운로드 허용'을 물어볼 수 있어요)`, "ok");
+}
+
+function setupWatermark(saved) {
+  setupWmPainter();
+  const drop = $("dropWm"), file = $("fileWm");
+  drop.addEventListener("click", () => file.click());
+  drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); } });
+  file.addEventListener("change", () => { addWmFiles(file.files); file.value = ""; });
+  ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (e) => addWmFiles(e.dataTransfer.files));
+  $("btnWmMark").addEventListener("click", () => openWmPainter(null).catch((e) => wmSay(e.message || String(e), "err")));
+  $("btnWmReset").addEventListener("click", () => { if (wm.busy) return; wm.items = []; renderWmThumbs(); renderWmMode(); wmSay(""); });
+  const p = (saved && saved.wmPrefs) || {};
+  if (p.mode === "local" || p.mode === "ai") wm.mode = p.mode;
+  if (p.model) wm.model = p.model;
+  const savePrefs = () => store.set({ wmPrefs: { mode: wm.mode, model: wm.model } });
+  $("wmMode").addEventListener("click", (e) => { const b = e.target.closest(".rchip"); if (b && !wm.busy) { wm.mode = b.dataset.m; renderWmMode(); savePrefs(); } });
+  $("wmModel").addEventListener("change", () => { wm.model = $("wmModel").value; renderWmMode(); savePrefs(); });
+  $("btnWmRun").addEventListener("click", runWatermark);
+  $("btnWmSave").addEventListener("click", saveAllWm);
+  loadWmTemplate(saved && saved.wmMask).then(renderWmThumbs);
+  renderWmMode();
+}
+
 function renderGallery() {
   const g = $("gallery"); g.textContent = "";
   state.history.forEach((e) => {
@@ -1214,7 +1582,7 @@ function renderGallery() {
       acts.append(vb, ub);
       card.append(acts);
       if (e.video) card.append(videoNode(e));
-      card.append(reviewNode(e));
+      if (!e.wm) card.append(reviewNode(e));
     }
     g.append(card);
   });
@@ -1900,11 +2268,58 @@ function buildAssistUser(o) {
   return L.join("\n");
 }
 
+// AI가 돌려준 JSON을 너그럽게 읽는다. 모델이 가끔 섞는 문법 실수를 문자열 밖에서만 고친다:
+//  · 끝 쉼표  {"a":1,}  [1,2,]      · 주석  // ...  /* ... */
+//  · 따옴표 없는 키  {title_ko: ""}  · 작은따옴표 키/값  {'a':'b'}
+//  · 굽은 따옴표 “ ” (문자열 경계로 쓰인 경우)  · 문자열 안의 줄바꿈·탭
+function repairJsonText(src) {
+  let out = "", i = 0, inStr = false, q = '"';
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (inStr) {
+      if (c === "\\") { out += c + (src[i + 1] || ""); i += 2; continue; }
+      if (c === q) { out += '"'; inStr = false; i++; continue; }
+      if (c === '"') { out += '\\"'; i++; continue; }           // 작은따옴표 문자열 안의 큰따옴표
+      if (c === "\n") { out += "\\n"; i++; continue; }
+      if (c === "\r") { i++; continue; }
+      if (c === "\t") { out += "\\t"; i++; continue; }
+      out += c; i++; continue;
+    }
+    if (c === '"' || c === "'") { inStr = true; q = c; out += '"'; i++; continue; }
+    if (c === "“" || c === "”") { inStr = true; q = "”"; out += '"'; i++; continue; }
+    if (c === "/" && src[i + 1] === "/") { while (i < n && src[i] !== "\n") i++; continue; }
+    if (c === "/" && src[i + 1] === "*") { const e = src.indexOf("*/", i + 2); i = e === -1 ? n : e + 2; continue; }
+    if (c === ",") {                                            // 끝 쉼표: 뒤에 공백만 있고 } 또는 ] 면 버린다
+      let j = i + 1; while (j < n && /\s/.test(src[j])) j++;
+      if (src[j] === "}" || src[j] === "]") { i++; continue; }
+    }
+    if (/[A-Za-z_$]/.test(c)) {                                 // 따옴표 없는 키 → "키"
+      let j = i; while (j < n && /[\w$]/.test(src[j])) j++;
+      const word = src.slice(i, j);
+      let k = j; while (k < n && /\s/.test(src[k])) k++;
+      if (src[k] === ":" && !/^(true|false|null)$/.test(word)) { out += '"' + word + '"'; i = j; continue; }
+      out += word; i = j; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
 function parseJsonLoose(text) {
   let t = String(text || "").trim().replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
   const a = t.indexOf("{"), b = t.lastIndexOf("}");
   if (a === -1 || b === -1 || b <= a) throw new Error("AI 응답에서 JSON을 찾지 못했습니다.");
-  return JSON.parse(t.slice(a, b + 1));
+  const body = t.slice(a, b + 1);
+  try { return JSON.parse(body); } catch (e1) {
+    try { return JSON.parse(repairJsonText(body)); } catch (e2) {
+      const m = String(e1.message).match(/position (\d+)/);
+      const p = m ? Number(m[1]) : -1;
+      const near = p >= 0 ? body.slice(Math.max(0, p - 60), p + 40).replace(/\s+/g, " ") : "";
+      console.warn("[Puture View] AI JSON 원문:", body);
+      throw new Error("AI 응답 JSON 형식이 깨져서 읽지 못했습니다. 한 번 더 시도해 주세요." + (near ? ` (문제 부분: …${near}…)` : "") + ` [${e1.message}]`);
+    }
+  }
 }
 
 async function callAssist(key, model, system, user, refs) {
@@ -2433,7 +2848,7 @@ function reviewNode(entry) {
 
 /* ---------- 초기화 ---------- */
 async function init() {
-  const saved = await store.get(["keys", "qwenBase", "last", "assistModel", "proofModel", "assistPrefs", "autoPrefs", "upPrefs"]);
+  const saved = await store.get(["keys", "qwenBase", "last", "assistModel", "proofModel", "assistPrefs", "autoPrefs", "upPrefs", "wmPrefs", "wmMask"]);
   if (saved.keys) state.keys = Object.assign(state.keys, saved.keys);
   if (saved.qwenBase) state.qwenBase = saved.qwenBase;
   if (saved.assistModel) state.assistModel = saved.assistModel;
@@ -2447,6 +2862,7 @@ async function init() {
   renderPresets();
   renderRoleBar();
   setupEditor();
+  setupWatermark(saved);
   const saveAssistPrefs = () => store.set({ assistPrefs: { preset: state.preset, kw: $("kw").value, autoAnalyze: $("autoAnalyze").checked, engine: $("assistEngine").value } });
   $("presets").addEventListener("click", saveAssistPrefs);
   $("assistEngine").addEventListener("change", saveAssistPrefs);
@@ -2487,7 +2903,7 @@ async function init() {
     state.assistModel = $("assistModel").value.trim() || "gemini-2.5-flash";
     state.proofModel = $("proofModel").value.trim() || "gemini-3.1-pro-preview";
     await store.set({ keys: state.keys, qwenBase: state.qwenBase, assistModel: state.assistModel, proofModel: state.proofModel });
-    renderPicker();
+    renderPicker(); renderWmMode();
     setStatus("API 키를 저장했습니다.", "ok");
   });
 

@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Puture View · 스토리보드 쇼츠</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="storyboard.css">
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>🎞 스토리보드 쇼츠</h1>
+    <p class="sub">상품 URL → AI 대본(후킹·자막·나레이션) → AI 장면 그림 → 움직이는 쇼츠 영상까지 한 번에</p>
+  </div>
+  <div class="toprow">
+    <span id="srvBadge" class="badge">PC 연결 확인 중</span>
+    <a class="ghost btnlink" href="app.html">← 이미지 스튜디오</a>
+  </div>
+</header>
+
+<main class="sbmain">
+  <!-- 1. 상품 -->
+  <section class="panel step" aria-labelledby="s1">
+    <h2 id="s1"><span class="num">1</span> 무엇으로 만들까요?</h2>
+    <div class="row">
+      <input id="sbUrl" type="url" placeholder="상품 주소 또는 블로그 글 주소 (예: https://blog.naver.com/tnc2022/글번호)">
+      <button id="btnLoad" class="ghost" type="button">불러오기</button>
+    </div>
+    <p class="hint">상품 페이지(티앤씨·스마트스토어)와 블로그 글을 알아서 구분합니다. 블로그 첫 화면 주소(blog.naver.com/아이디)를 넣으면 최근 글 목록이 나오고, 아래 칸에 글 제목을 적으면 그 글을 찾아 줍니다.</p>
+    <div class="row">
+      <input id="sbTopic" type="text" placeholder="블로그 글 제목 또는 주제 한 줄: 예) 셀프관리 vs 방문관리, 우리 집은 뭐가 맞을까?">
+      <button id="btnTopic" class="ghost" type="button">이 주제로 시작</button>
+    </div>
+    <div id="prodBox" class="prodbox" hidden></div>
+    <input id="fileViews" type="file" accept="image/*" multiple hidden>
+    <p id="loadStatus" class="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <!-- 2. 대본 -->
+  <section class="panel step" aria-labelledby="s2">
+    <h2 id="s2"><span class="num">2</span> 스토리 형식</h2>
+    <p class="label">이야기 구성</p>
+    <div id="styles" class="cards"></div>
+    <p class="label">그림 느낌</p>
+    <div id="looks" class="rchips"></div>
+    <p class="label">배경 느낌 <small>전체 장면의 장소 · 자동이면 제품에 맞게 AI가 정함</small></p>
+    <div id="bgs" class="rchips"></div>
+    <p class="label">내 블로그 그림 스타일 (선택, 최대 2장)</p>
+    <div class="stylerow">
+      <div id="dropStyle" class="drop small" tabindex="0" role="button" aria-label="화풍 참고 이미지 선택 또는 끌어다 놓기">블로그에 올린 일러스트를 끌어다 놓거나 클릭 · Ctrl+V<br><small>모든 장면을 이 그림의 화풍·색감으로 맞춥니다 (내용은 따라 하지 않음)</small></div>
+      <div id="styleThumbs" class="thumbs"></div>
+    </div>
+    <input id="fileStyle" type="file" accept="image/*" multiple hidden>
+    <div class="row gap">
+      <input id="styleBlogUrl" type="url" placeholder="내 블로그 글 주소에서 그림체 가져오기 (예: https://blog.naver.com/tnc2022/글번호)">
+      <button id="btnStyleBlog" class="ghost" type="button">🖌 블로그 그림체 가져오기</button>
+    </div>
+    <div id="styleCands" class="stylecands"></div>
+    <div id="heroBox" class="herobox" hidden></div>
+    <div id="heroBox2" class="herobox" hidden></div>
+    <label class="check"><input id="useHero" type="checkbox" checked> 블로그 주인공을 영상 첫 번째(·두 번째) 인물로 쓰기</label>
+    <p id="styleStatus" class="status" role="status" aria-live="polite"></p>
+    <div class="grid3">
+      <label class="field"><span>등장인물 구성</span>
+        <select id="castMode">
+          <option value="auto">AI가 내용에 맞게 고르기</option>
+          <option value="solo">1명 혼잣말 (브이로그)</option>
+          <option value="duo">2명 대화</option>
+          <option value="trio">3명 대화</option>
+          <option value="interview">인터뷰 (여러 사람 한마디씩)</option>
+          <option value="narration">사람 없이 배경·사물 + 내레이션</option>
+        </select></label>
+      <label class="field"><span>컷 수</span>
+        <select id="cutCount"><option value="5">5장면 (약 25초)</option><option value="6" selected>6장면 (약 30초)</option></select></label>
+      <label class="field"><span>대본 AI</span>
+        <select id="writer">
+          <option value="gemini">Gemini (기본)</option>
+          <option value="claude-haiku-5-5">Claude Haiku 5.5</option>
+          <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (고급)</option>
+          <option value="local">AI 없이 기본 대본</option>
+        </select></label>
+      <label class="field"><span>추가 요청 (선택)</span>
+        <textarea id="wish" rows="2" placeholder="예) 신혼부부 주방, 더 웃기게, 겨울 분위기 (상품을 불러오면 아래에 추천이 나와요)"></textarea></label>
+    </div>
+    <div class="grid3">
+      <label class="field"><span>가격 이야기</span>
+        <select id="priceMode"><option value="talk" selected>대화 속에 자연스럽게 한 번</option><option value="none">넣지 않음 (사용 장면만)</option></select></label>
+    </div>
+    <div id="wishBox" class="wishbox" hidden>
+      <div class="wishhead">
+        <p class="label">💡 추천 추가 요청 <small>누르면 위 칸에 들어가고, 어울리는 이야기 구성도 함께 골라져요</small></p>
+        <button id="btnWishMore" class="ghost" type="button">🔄 다른 추천</button>
+      </div>
+      <div id="wishChips" class="wishchips"></div>
+      <p id="wishStatus" class="status" role="status" aria-live="polite"></p>
+    </div>
+    <button id="btnWrite" class="primary alt" type="button">✍ 대본·스토리보드 만들기</button>
+    <p id="writeStatus" class="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <!-- 3. 그림 -->
+  <section class="panel step" aria-labelledby="s3">
+    <h2 id="s3"><span class="num">3</span> 장면 그림 (9:16)</h2>
+    <div id="castPanel" class="castpanel" hidden></div>
+    <div class="grid3">
+      <label class="field"><span>이미지 모델</span><select id="imgModel"></select></label>
+      <label class="field"><span>화질</span><select id="imgQuality"></select></label>
+      <div class="field"><span>예상 비용</span><div id="imgCost" class="costbox">-</div></div>
+    </div>
+    <label class="check"><input id="keepProduct" type="checkbox"> (실사·작은 가전용) 제품 주인공 컷 1개만 실제 제품 사진 그대로 얹기 <small class="hint">— 침대·매트리스처럼 큰 제품이나 일러스트에서는 끄세요</small></label>
+    <label class="check"><input id="continuity" type="checkbox" checked> 첫 컷의 인물·집·색감을 다른 컷에도 이어가기</label>
+    <label class="check"><input id="autoQc" type="checkbox" checked> 🔍 그림 자동 검수 - 손·얼굴·글자·소품이 어색하거나 제품이 잘 안 보이면 한 번 다시 그리기 <small class="hint">(검수 1회 약 1원, 다시 그리면 그림 1장 값)</small></label>
+    <div class="row gap">
+      <button id="btnFrames" class="primary" type="button">🎨 전체 장면 그리기</button>
+      <button id="btnShuffle" class="ghost" type="button" title="카메라 무빙·장면 전환·자막 등장을 새로 섞습니다">🎲 움직임 다시 섞기</button>
+      <button id="btnShots" class="ghost" type="button" title="컷마다 촬영 각도를 새로 섞습니다 (다시 그려야 적용)">🎥 각도 다시 섞기</button>
+    </div>
+    <p id="frameStatus" class="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <!-- 스토리보드 -->
+  <section class="panel boardwrap" aria-labelledby="sb">
+    <div class="boardhead">
+      <h2 id="sb">스토리보드</h2>
+      <div id="metaBox" class="metabox"></div>
+    </div>
+    <div id="board" class="board"><p class="empty">대본을 만들면 컷이 여기에 나옵니다.</p></div>
+  </section>
+
+  <!-- 4. 영상 -->
+  <section class="panel step videostep" aria-labelledby="s4">
+    <h2 id="s4"><span class="num">4</span> 영상 만들기</h2>
+    <div class="vgrid">
+      <div class="playerbox">
+        <canvas id="player" width="360" height="640" aria-label="스토리보드 미리보기"></canvas>
+        <div class="row gap">
+          <button id="btnPlay" class="ghost" type="button">▶ 미리보기 재생</button>
+          <span class="hint">미리보기는 대사 목소리와 함께 재생됩니다. 전환·효과는 단순하게 보여 줍니다.</span>
+        </div>
+      </div>
+      <div class="vopts">
+        <p class="label">소리 · 분위기 <small class="hint">영상마다 다르게 섞입니다</small></p>
+        <label class="field"><span>🎙 대사 목소리</span>
+          <select id="voiceMode">
+            <option value="ai">AI 성우 - 인물마다 다른 목소리 (Gemini)</option>
+            <option value="typecast">타입캐스트 성우 - 감정 자동 (Typecast API)</option>
+            <option value="auto">윈도우 기본 음성 (한 목소리)</option>
+            <option value="off">목소리 없음 (자막만)</option>
+          </select></label>
+        <div id="tcBox" class="tcbox" hidden>
+          <label class="field"><span>타입캐스트 API 키</span>
+            <span class="row"><input id="tcKey" type="password" autocomplete="off" placeholder="typecast.ai → API 콘솔에서 발급 (붙여 넣으면 자동 연결)"><button id="btnTcCheck" class="ghost" type="button" style="width:auto;margin:0">연결 확인</button></span></label>
+          <p id="tcStatus" class="status" role="status" aria-live="polite"></p>
+          <p class="hint">글자당 1크레딧 (영상 1개 대사 약 150~250자 · 무료 월 15,000크레딧). 무료 플랜 음성은 외부에 올릴 때 출처 표기가 필요하고 상업적 이용은 안 됩니다. 키는 이 브라우저에만 저장됩니다.</p>
+        </div>
+        <label class="field"><span>🎵 배경음악</span>
+          <select id="bgmMode">
+            <option value="auto">자동 - 영상마다 새로 작곡 (이야기에 맞는 분위기)</option>
+            <option value="bright">밝은</option><option value="chill">잔잔한 (로파이)</option><option value="upbeat">신나는</option>
+            <option value="funny">귀엽고 웃긴</option><option value="emotional">감성</option>
+            <option value="folder">내 음악 폴더 (sounds/bgm에 넣은 음원)</option><option value="christmas">크리스마스</option>
+            <option value="off">배경음악 없음</option>
+          </select></label>
+        <label class="field"><span>✨ 분위기 효과</span>
+          <select id="fxMode">
+            <option value="auto">자동 - 영상마다 다르게 (눈 제외)</option>
+            <option value="none">효과 없음</option><option value="bokeh">빛망울</option><option value="sparkle">반짝이</option>
+            <option value="lightleak">따뜻한 빛 번짐</option><option value="film">필름 무드</option><option value="grain">필름 질감</option>
+            <option value="vignette">가장자리 어둡게</option><option value="snow">눈 내림 (겨울)</option>
+          </select></label>
+        <label class="field"><span>🔚 엔딩 문구 (2~3초, [ ]는 노란 강조)</span>
+          <input id="endText" type="text" value="자세한 내용은 [블로그]에서 확인하세요"></label>
+        <label class="check"><input id="endOn" type="checkbox" checked> 엔딩 넣기 (마지막 장면을 흐리게 깔고 문구 + 아래 화살표)</label>
+        <button id="btnVoices" class="ghost" type="button">🎙 대사 녹음 / 다시 녹음 (목소리 새로 고르기)</button>
+        <p class="label">AI 모션 (선택, 유료)</p>
+        <p class="hint">컷 카드의 "🎬 AI 모션"을 켠 컷만 MiniMax로 실제로 움직이게 만듭니다. 나머지 컷은 무료 카메라 무빙(확대·이동)으로 움직입니다. <span id="motionCost"></span></p>
+        <button id="btnMotion" class="ghost" type="button">🎬 켠 컷 AI 모션 만들기</button>
+        <hr>
+        <button id="btnRender" class="primary" type="button">🎞 쇼츠 영상 만들기 (PC 연결 프로그램)</button>
+        <button id="btnBrowser" class="ghost" type="button">브라우저에서 바로 만들기 (연결 프로그램 없이 · 대사만, 배경음악 없음)</button>
+        <button id="btnAll" class="primary alt" type="button">🚀 URL부터 영상까지 한 번에</button>
+        <p id="renderStatus" class="status" role="status" aria-live="polite"></p>
+        <div id="renderOut" class="renderout" hidden></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+<script src="storyboard.js"></script>
+</body>
+</html>
